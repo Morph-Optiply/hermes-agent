@@ -1635,8 +1635,12 @@ def _deliver_result(job: dict, content: str, adapters=None, loop=None) -> Option
         logger.warning("Job '%s': %s", job["id"], msg)
         return msg
 
-    from tools.send_message_tool import _send_to_platform
+    from tools.send_message_tool import _extract_slack_structured_message, _send_to_platform
     from gateway.config import load_gateway_config, Platform
+
+    structured_content, slack_blocks, slack_attachments = _extract_slack_structured_message(content)
+    if slack_blocks or slack_attachments:
+        content = structured_content
 
     # Optionally wrap the content with a header/footer so the user knows this
     # is a cron delivery.  Wrapping is on by default; set cron.wrap_response: false
@@ -1926,6 +1930,11 @@ def _deliver_result(job: dict, content: str, adapters=None, loop=None) -> Option
                 if route_thread_id:
                     route_metadata["thread_id"] = route_thread_id
                 media_metadata = {"thread_id": thread_id} if thread_id else None
+            if platform == Platform.SLACK:
+                if slack_blocks:
+                    route_metadata["slack_blocks"] = slack_blocks
+                if slack_attachments:
+                    route_metadata["slack_attachments"] = slack_attachments
 
             try:
                 # Send cleaned text (MEDIA tags stripped) — not the raw content.
@@ -2175,7 +2184,16 @@ def _deliver_result(job: dict, content: str, adapters=None, loop=None) -> Option
                 delivery_errors.extend(target_errors)
                 continue
             # Standalone path: run the async send in a fresh event loop (safe from any thread)
-            coro = _send_to_platform(platform, pconfig, chat_id, cleaned_delivery_content, thread_id=thread_id, media_files=media_files)
+            coro = _send_to_platform(
+                platform,
+                pconfig,
+                chat_id,
+                cleaned_delivery_content,
+                thread_id=thread_id,
+                media_files=media_files,
+                slack_blocks=slack_blocks if platform == Platform.SLACK else None,
+                slack_attachments=slack_attachments if platform == Platform.SLACK else None,
+            )
             try:
                 result = asyncio.run(coro)
             except RuntimeError as run_err:
@@ -2204,7 +2222,19 @@ def _deliver_result(job: dict, content: str, adapters=None, loop=None) -> Option
                 try:
                     pool = concurrent.futures.ThreadPoolExecutor(max_workers=1)
                     try:
-                        future = pool.submit(asyncio.run, _send_to_platform(platform, pconfig, chat_id, cleaned_delivery_content, thread_id=thread_id, media_files=media_files))
+                        future = pool.submit(
+                            asyncio.run,
+                            _send_to_platform(
+                                platform,
+                                pconfig,
+                                chat_id,
+                                cleaned_delivery_content,
+                                thread_id=thread_id,
+                                media_files=media_files,
+                                slack_blocks=slack_blocks if platform == Platform.SLACK else None,
+                                slack_attachments=slack_attachments if platform == Platform.SLACK else None,
+                            ),
+                        )
                         result = future.result(timeout=30)
                     finally:
                         pool.shutdown(wait=False)

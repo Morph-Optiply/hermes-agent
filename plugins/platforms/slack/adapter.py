@@ -444,6 +444,26 @@ def _extract_text_from_slack_blocks(blocks: list) -> str:
         prefix = ((">" * quote_depth) + " ") if quote_depth else ""
         parts.append(f"{prefix}{bullet}{text}".rstrip())
 
+    def _render_rich_text_node(node: dict) -> str:
+        """Render a nested rich-text node as compact inline text."""
+        node_type = (node or {}).get("type", "")
+        if node_type == "rich_text_section":
+            return _render_inline_elements(node.get("elements", []))
+        if node_type == "rich_text_preformatted":
+            rendered = [_render_rich_text_node(child) for child in node.get("elements", [])]
+            return "\n".join(part for part in rendered if part)
+        if node_type in {
+            "rich_text_quote",
+            "rich_text_list",
+            "rich_text_table",
+            "rich_text_table_row",
+            "rich_text_table_cell",
+        }:
+            rendered = [_render_rich_text_node(child) for child in node.get("elements", [])]
+            separator = "\t" if node_type in {"rich_text_table", "rich_text_table_row"} else " "
+            return separator.join(part.strip() for part in rendered if part and part.strip())
+        return _render_inline_elements([node])
+
     def _walk_elements(elements: list, quote_depth: int = 0, bullet: str = "") -> None:
         for elem in elements:
             elem_type = elem.get("type", "")
@@ -476,6 +496,17 @@ def _extract_text_from_slack_blocks(blocks: list) -> str:
                     lang = elem.get("language", "")
                     _append_line(
                         f"```{lang}\n{code_text}\n```",
+                        quote_depth=quote_depth,
+                        bullet=bullet,
+                    )
+            elif elem_type == "rich_text_table":
+                for row in elem.get("elements", []):
+                    cells = [
+                        _render_rich_text_node(cell).strip()
+                        for cell in row.get("elements", [])
+                    ]
+                    _append_line(
+                        "\t".join(cells).rstrip(),
                         quote_depth=quote_depth,
                         bullet=bullet,
                     )
@@ -530,6 +561,33 @@ def _extract_text_from_slack_attachments(attachments: list) -> str:
         lines += got
 
     return "\n".join(line for line in lines if line).strip()
+
+
+def _extract_structured_slack_message(
+    content: str,
+) -> tuple[str, Optional[list], Optional[list]]:
+    """Extract fallback text and explicit Slack presentation fields from JSON."""
+    if not isinstance(content, str):
+        return content, None, None
+    stripped = content.strip()
+    if not stripped.startswith("{"):
+        return content, None, None
+    try:
+        payload = json.loads(stripped)
+    except (TypeError, ValueError):
+        return content, None, None
+    if not isinstance(payload, dict):
+        return content, None, None
+    blocks = payload.get("slack_blocks")
+    attachments = payload.get("slack_attachments")
+    if not blocks and not attachments:
+        return content, None, None
+    text = payload.get("text")
+    if not isinstance(text, str) or not text.strip():
+        text = payload.get("fallback_text")
+    if not isinstance(text, str) or not text.strip():
+        return content, None, None
+    return text, blocks, attachments
 
 
 _SLACK_MRKDWN_LINK_RE = re.compile(
@@ -2519,6 +2577,11 @@ class SlackAdapter(BasePlatformAdapter):
                 )
                 return fallback_result
 
+            structured_content, parsed_blocks, parsed_attachments = (
+                _extract_structured_slack_message(content)
+            )
+            content = structured_content
+
             # Convert standard markdown → Slack mrkdwn
             formatted = self.format_message(content)
 
@@ -2542,25 +2605,30 @@ class SlackAdapter(BasePlatformAdapter):
             # Controlled via platform config: gateway.slack.reply_broadcast
             broadcast = self.config.extra.get("reply_broadcast", False)
 
-            # Block Kit (opt-in): render the primary message as structured
-            # blocks. Only applied to a single-chunk message — a >39k response
-            # that had to be split is pathological for Block Kit's 50-block /
-            # 3000-char limits, so those fall back to plain text. The ``text``
-            # field is always kept as the notification/accessibility fallback.
-            blocks = self._maybe_blocks(content) if len(chunks) == 1 else None
+            slack_blocks = (
+                (metadata or {}).get("slack_blocks")
+                or parsed_blocks
+            )
+            slack_attachments = (
+                (metadata or {}).get("slack_attachments")
+                or parsed_attachments
+            )
+            if not slack_blocks and not slack_attachments and len(chunks) == 1:
+                slack_blocks = self._maybe_blocks(content)
 
-            for i, chunk in enumerate(chunks):
-                kwargs = {
+            if slack_blocks or slack_attachments:
+                kwargs: Dict[str, Any] = {
                     "channel": chat_id,
-                    "text": chunk,
+                    "text": chunks[0] if chunks else "",
                     "mrkdwn": True,
                 }
-                if blocks and i == 0:
-                    kwargs["blocks"] = blocks
+                if slack_blocks:
+                    kwargs["blocks"] = slack_blocks
+                if slack_attachments:
+                    kwargs["attachments"] = slack_attachments
                 if thread_ts:
                     kwargs["thread_ts"] = thread_ts
-                    # Only broadcast the first chunk of the first reply
-                    if broadcast and i == 0:
+                    if broadcast:
                         kwargs["reply_broadcast"] = True
 
                 try:
@@ -2580,6 +2648,20 @@ class SlackAdapter(BasePlatformAdapter):
                         ).chat_postMessage(**retry_kwargs)
                     else:
                         raise
+            else:
+                for i, chunk in enumerate(chunks):
+                    kwargs = {
+                        "channel": chat_id,
+                        "text": chunk,
+                        "mrkdwn": True,
+                    }
+                    if thread_ts:
+                        kwargs["thread_ts"] = thread_ts
+                        if broadcast and i == 0:
+                            kwargs["reply_broadcast"] = True
+                    last_result = await self._get_client(
+                        chat_id, team_id=team_id
+                    ).chat_postMessage(**kwargs)
 
             # Clear Slack Assistant status as soon as the final message is posted.
             if thread_ts:
@@ -5336,7 +5418,10 @@ class SlackAdapter(BasePlatformAdapter):
         # a bot *user* id — probe users.info for suspicious unlabeled events:
         # real human-authored Slack messages normally carry client_msg_id;
         # bot/app-originated events that slip past the markers often do not.
-        msg_user = event.get("user", "")
+        bot_profile = event.get("bot_profile") or {}
+        msg_user = event.get("user", "") or (
+            bot_profile.get("user_id", "") if isinstance(bot_profile, dict) else ""
+        )
         sender_is_bot = self._event_declares_bot_sender(event)
         if not sender_is_bot and msg_user and not event.get("client_msg_id"):
             sender_is_bot = await self._resolve_user_is_bot(
@@ -5345,23 +5430,25 @@ class SlackAdapter(BasePlatformAdapter):
                 team_id=str(event.get("team") or event.get("team_id") or ""),
             )
         if sender_is_bot:
+            own_bot_user_id = (
+                self._team_bot_user_ids.get(dedup_team_id) or self._bot_user_id
+            )
+            if msg_user and own_bot_user_id and msg_user == own_bot_user_id:
+                return
             allow_bots = self._slack_allow_bots()
             if allow_bots == "none":
                 return
             elif allow_bots == "mentions":
                 # Include Block-Kit-only mentions, not just the flat text (#52387)
                 text_check = _slack_mention_detection_text(event)
-                if self._bot_user_id and f"<@{self._bot_user_id}>" not in text_check:
+                if own_bot_user_id and f"<@{own_bot_user_id}>" not in text_check:
                     logger.debug(
                         "[Slack] Dropping bot message under allow_bots=mentions: "
                         "no <@%s> mention in flat text or blocks",
-                        self._bot_user_id,
+                        own_bot_user_id,
                     )
                     return
             # "all" falls through to process the message
-            # Always ignore our own messages to prevent echo loops
-            if msg_user and self._bot_user_id and msg_user == self._bot_user_id:
-                return
 
         # Ignore message deletions. Edits are normalized above so an @mention
         # added by edit can still wake the bot once.
@@ -5497,7 +5584,14 @@ class SlackAdapter(BasePlatformAdapter):
             team_id=outer_team_id,
             body=payload,
         )
-        user_id = event.get("user") or assistant_meta.get("user_id", "")
+        user_id = (
+            event.get("user")
+            or (event.get("bot_profile") or {}).get("user_id", "")
+            or event.get("workflow_id")
+            or event.get("app_id")
+            or event.get("bot_id")
+            or assistant_meta.get("user_id", "")
+        )
         if not channel_id:
             channel_id = assistant_meta.get("channel_id", "")
         team_id = outer_team_id or assistant_meta.get("team_id", "")
@@ -8609,6 +8703,8 @@ async def _standalone_send(
     media_files=None,
     force_document=False,
     caption=None,
+    blocks=None,
+    attachments=None,
 ):
     """Out-of-process Slack delivery via the Web API.
 
@@ -8679,6 +8775,12 @@ async def _standalone_send(
         chat_id = resolved
 
 
+    structured_message, parsed_blocks, parsed_attachments = (
+        _extract_structured_slack_message(message)
+    )
+    blocks = blocks or parsed_blocks
+    attachments = attachments or parsed_attachments
+
     media_files = media_files or []
     warnings: List[str] = []
 
@@ -8695,7 +8797,7 @@ async def _standalone_send(
             )
             return text
 
-    formatted = _format_mrkdwn(message) if message else message
+    formatted = _format_mrkdwn(structured_message) if structured_message else structured_message
     formatted_caption = _format_mrkdwn(caption) if caption else caption
 
     # --- Media path: AsyncWebClient.files_upload_v2 (+ optional text) ---
@@ -8840,6 +8942,10 @@ async def _standalone_send(
             payload = {"channel": chat_id, "text": formatted, "mrkdwn": True}
             if thread_id:
                 payload["thread_ts"] = thread_id
+            if blocks:
+                payload["blocks"] = blocks
+            if attachments:
+                payload["attachments"] = attachments
             for tok in tokens:
                 headers = {
                     "Authorization": f"Bearer {tok}",

@@ -4,7 +4,7 @@ import pytest
 
 from gateway.config import GatewayConfig, Platform, PlatformConfig
 from gateway.platforms.base import SendResult
-from gateway.run import GatewayRunner
+from gateway.run import GatewayRunner, _route_status_callback_via_private_notice
 from gateway.session import SessionSource
 
 
@@ -46,4 +46,50 @@ async def test_deliver_platform_notice_uses_private_delivery_when_configured():
     )
     adapter.send.assert_not_awaited()
 
+
+@pytest.mark.asyncio
+async def test_private_notice_without_user_suppresses_public_when_requested():
+    runner, adapter = _make_runner(extra={"notice_delivery": "private"})
+    source = _make_source()
+    source.user_id = None
+
+    await runner._deliver_platform_notice(
+        source, "hello", allow_public_fallback=False
+    )
+
+    adapter.send_private_notice.assert_not_awaited()
+    adapter.send.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_private_notice_failure_can_suppress_public_fallback():
+    runner, adapter = _make_runner(extra={"notice_delivery": "private"})
+    adapter.send_private_notice = AsyncMock(
+        return_value=SendResult(success=False, error="nope")
+    )
+
+    await runner._deliver_platform_notice(
+        _make_source(), "hello", allow_public_fallback=False
+    )
+
+    adapter.send.assert_not_awaited()
+
+
+def test_only_lifecycle_status_uses_private_notice_route():
+    config = GatewayConfig(
+        platforms={
+            Platform.SLACK: PlatformConfig(
+                enabled=True,
+                token="***",
+                extra={"notice_delivery": "private"},
+            )
+        }
+    )
+
+    assert _route_status_callback_via_private_notice(
+        config, Platform.SLACK, "lifecycle"
+    )
+    assert not _route_status_callback_via_private_notice(
+        config, Platform.SLACK, "tool.started"
+    )
 

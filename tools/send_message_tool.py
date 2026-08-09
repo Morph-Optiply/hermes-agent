@@ -694,6 +694,8 @@ async def _send_via_adapter(
     thread_id=None,
     media_files=None,
     force_document=False,
+    blocks=None,
+    attachments=None,
 ):
     """Send a message via a live gateway adapter, with a standalone fallback
     for out-of-process callers (e.g. cron running separately from the gateway).
@@ -724,6 +726,11 @@ async def _send_via_adapter(
                 metadata = {}
                 if thread_id:
                     metadata["thread_id"] = thread_id
+                if platform_name == "slack":
+                    if blocks:
+                        metadata["slack_blocks"] = blocks
+                    if attachments:
+                        metadata["slack_attachments"] = attachments
                 if platform_name == "ntfy" and chat_id:
                     metadata["publish_topic"] = chat_id
                 if not metadata:
@@ -746,13 +753,16 @@ async def _send_via_adapter(
 
     if entry is not None and entry.standalone_sender_fn is not None:
         try:
+            send_kwargs = {
+                "thread_id": thread_id,
+                "media_files": media_files,
+                "force_document": force_document,
+            }
+            if platform_name == "slack":
+                send_kwargs["blocks"] = blocks
+                send_kwargs["attachments"] = attachments
             result = await entry.standalone_sender_fn(
-                pconfig,
-                chat_id,
-                chunk,
-                thread_id=thread_id,
-                media_files=media_files,
-                force_document=force_document,
+                pconfig, chat_id, chunk, **send_kwargs
             )
         except asyncio.CancelledError:
             raise
@@ -780,7 +790,47 @@ async def _send_via_adapter(
     }
 
 
-async def _send_to_platform(platform, pconfig, chat_id, message, thread_id=None, media_files=None, force_document=False):
+def _extract_slack_structured_message(message):
+    """Return fallback text and explicit Slack blocks/attachments from JSON.
+
+    Plain text and JSON objects without Slack presentation fields are returned
+    unchanged. Only the namespaced ``slack_*`` fields opt into structured
+    delivery so ordinary JSON with native-looking keys remains verbatim.
+    """
+    if not isinstance(message, str):
+        return message, None, None
+    stripped = message.strip()
+    if not stripped.startswith("{"):
+        return message, None, None
+    try:
+        payload = json.loads(stripped)
+    except (TypeError, ValueError):
+        return message, None, None
+    if not isinstance(payload, dict):
+        return message, None, None
+    blocks = payload.get("slack_blocks")
+    attachments = payload.get("slack_attachments")
+    if not blocks and not attachments:
+        return message, None, None
+    text = payload.get("text")
+    if not isinstance(text, str) or not text.strip():
+        text = payload.get("fallback_text")
+    if not isinstance(text, str) or not text.strip():
+        return message, None, None
+    return text, blocks, attachments
+
+
+async def _send_to_platform(
+    platform,
+    pconfig,
+    chat_id,
+    message,
+    thread_id=None,
+    media_files=None,
+    force_document=False,
+    slack_blocks=None,
+    slack_attachments=None,
+):
     """Route a message to the appropriate platform sender.
 
     Long messages are automatically chunked to fit within platform limits
@@ -790,6 +840,11 @@ async def _send_to_platform(platform, pconfig, chat_id, message, thread_id=None,
     from gateway.config import Platform
 
     media_files = media_files or []
+    if platform == Platform.SLACK:
+        parsed_message, parsed_blocks, parsed_attachments = _extract_slack_structured_message(message)
+        message = parsed_message
+        slack_blocks = slack_blocks or parsed_blocks
+        slack_attachments = slack_attachments or parsed_attachments
 
     # Weixin handles text/media delivery inside its native helper and does not
     # need the optional platform adapter imports below. Keep this branch early
@@ -843,6 +898,15 @@ async def _send_to_platform(platform, pconfig, chat_id, message, thread_id=None,
         chunks = BasePlatformAdapter.truncate_message(message, max_len, len_fn=_len_fn)
     else:
         chunks = [message]
+
+    if slack_blocks or slack_attachments:
+        if platform != Platform.SLACK:
+            slack_blocks = None
+            slack_attachments = None
+        else:
+            # Explicit Slack presentation fields belong to one API message;
+            # keep the top-level text as its accessibility fallback.
+            chunks = [message]
 
     # --- Telegram: special handling for media attachments ---
     # _send_telegram now owns text chunking internally — it formats the full
@@ -1097,6 +1161,8 @@ async def _send_to_platform(platform, pconfig, chat_id, message, thread_id=None,
                 thread_id=thread_id,
                 media_files=media_files if is_last else [],
                 force_document=force_document,
+                blocks=slack_blocks,
+                attachments=slack_attachments,
             )
             if isinstance(result, dict) and result.get("error"):
                 return result

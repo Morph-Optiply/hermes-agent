@@ -771,6 +771,21 @@ def _prepare_gateway_status_message(platform: Any, event_type: str, message: str
     return text
 
 
+def _route_status_callback_via_private_notice(
+    config: Any, platform: Any, event_type: str
+) -> bool:
+    """Route lifecycle status through the configured private notice rail."""
+    if event_type != "lifecycle":
+        return False
+    getter = getattr(config, "get_notice_delivery", None)
+    if not callable(getter):
+        return False
+    try:
+        return getter(platform) == "private"
+    except Exception:
+        return False
+
+
 def render_notice_line(notice) -> str:
     """Render an AgentNotice to a single plaintext line for messaging platforms.
 
@@ -4520,8 +4535,24 @@ class TurnRunner:
                 _redact_gateway_user_facing_secrets(str(message or ""))[:160],
             )
             return
+        if _route_status_callback_via_private_notice(
+            getattr(self._runner, "config", None), ctx.source.platform, event_type
+        ):
+            status_coro = self._runner._deliver_platform_notice(
+                ctx.source,
+                prepared_message,
+                allow_public_fallback=False,
+            )
+        else:
+            status_coro = _send_or_update_status_coro(
+                ctx._status_adapter,
+                ctx._status_chat_id,
+                event_type,
+                prepared_message,
+                ctx._status_thread_metadata,
+            )
         _fut = safe_schedule_threadsafe(
-            _send_or_update_status_coro(ctx._status_adapter, ctx._status_chat_id, event_type, prepared_message, ctx._status_thread_metadata),
+            status_coro,
             ctx._loop_for_step,
             logger=logger,
             log_message=f"status_callback ({event_type}) scheduling error",
@@ -5039,7 +5070,9 @@ class TurnRunner:
             if not line:
                 return
             safe_schedule_threadsafe(
-                self._runner._deliver_platform_notice(ctx.source, line),
+                self._runner._deliver_platform_notice(
+                    ctx.source, line, allow_public_fallback=False
+                ),
                 ctx._loop_for_step,
                 logger=logger,
                 log_message="notice_callback delivery scheduling error",
@@ -14150,7 +14183,13 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
 
 
 
-    async def _deliver_platform_notice(self, source, content: str) -> None:
+    async def _deliver_platform_notice(
+        self,
+        source,
+        content: str,
+        *,
+        allow_public_fallback: bool = True,
+    ) -> None:
         """Deliver a setup/operational notice using platform-specific privacy rules."""
         adapter = self._adapter_for_source(source)
         if not adapter:
@@ -14173,22 +14212,42 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
             notice_delivery = config.get_notice_delivery(source.platform)
 
         metadata = self._thread_metadata_for_source(source)
-        if notice_delivery == "private" and getattr(source, "user_id", None):
-            try:
-                result = await adapter.send_private_notice(
-                    source.chat_id,
-                    source.user_id,
-                    content,
-                    metadata=metadata,
-                )
-                if getattr(result, "success", False):
-                    return
-            except Exception:
-                logger.debug(
-                    "[%s] send_private_notice failed, falling back to public",
+        if notice_delivery == "private":
+            if getattr(source, "user_id", None):
+                try:
+                    result = await adapter.send_private_notice(
+                        source.chat_id,
+                        source.user_id,
+                        content,
+                        metadata=metadata,
+                    )
+                    if getattr(result, "success", False):
+                        return
+                    if not allow_public_fallback:
+                        logger.warning(
+                            "[%s] private notice failed; suppressing public fallback",
+                            getattr(source, "platform", "?"),
+                        )
+                        return
+                except Exception:
+                    if not allow_public_fallback:
+                        logger.warning(
+                            "[%s] send_private_notice failed; suppressing public fallback",
+                            getattr(source, "platform", "?"),
+                            exc_info=True,
+                        )
+                        return
+                    logger.debug(
+                        "[%s] send_private_notice failed, falling back to public",
+                        getattr(source, "platform", "?"),
+                        exc_info=True,
+                    )
+            elif not allow_public_fallback:
+                logger.warning(
+                    "[%s] private notice has no user_id; suppressing public fallback",
                     getattr(source, "platform", "?"),
-                    exc_info=True,
                 )
+                return
 
         await adapter.send(source.chat_id, content, metadata=metadata)
 

@@ -285,6 +285,129 @@ class TestDeliverResultWrapping:
         assert "Here is today's summary." in sent_content
         assert "To stop or manage this job" in sent_content
 
+    def test_standalone_slack_delivery_preserves_structured_payload(self):
+        from gateway.config import Platform
+
+        pconfig = MagicMock(enabled=True)
+        mock_cfg = MagicMock()
+        mock_cfg.platforms = {Platform.SLACK: pconfig}
+        blocks = [{"type": "section", "text": {"type": "mrkdwn", "text": "*Rows*"}}]
+        content = json.dumps({"text": "fallback", "slack_blocks": blocks})
+
+        with (
+            patch("gateway.config.load_gateway_config", return_value=mock_cfg),
+            patch("cron.scheduler.load_config", return_value={"cron": {"wrap_response": False}}),
+            patch(
+                "tools.send_message_tool._send_to_platform",
+                new=AsyncMock(return_value={"success": True}),
+            ) as send_mock,
+        ):
+            result = _deliver_result(
+                {
+                    "id": "structured-slack",
+                    "name": "Structured Slack",
+                    "deliver": "origin",
+                    "origin": {"platform": "slack", "chat_id": "C123"},
+                },
+                content,
+            )
+
+        assert result is None
+        kwargs = send_mock.await_args.kwargs
+        assert send_mock.await_args.args[3] == "fallback"
+        assert kwargs["slack_blocks"] == blocks
+        assert kwargs["slack_attachments"] is None
+
+    @pytest.mark.parametrize(
+        "content",
+        [
+            json.dumps(
+                {
+                    "text": "ordinary payload",
+                    "blocks": [{"type": "section"}],
+                    "attachments": [{"text": "details"}],
+                }
+            ),
+            json.dumps(
+                {
+                    "fallback_text": "",
+                    "slack_attachments": [{"text": "details"}],
+                }
+            ),
+        ],
+    )
+    def test_slack_delivery_keeps_non_opt_in_json_verbatim(self, content):
+        from gateway.config import Platform
+
+        pconfig = MagicMock(enabled=True)
+        mock_cfg = MagicMock()
+        mock_cfg.platforms = {Platform.SLACK: pconfig}
+
+        with (
+            patch("gateway.config.load_gateway_config", return_value=mock_cfg),
+            patch("cron.scheduler.load_config", return_value={"cron": {"wrap_response": False}}),
+            patch(
+                "tools.send_message_tool._send_to_platform",
+                new=AsyncMock(return_value={"success": True}),
+            ) as send_mock,
+        ):
+            result = _deliver_result(
+                {
+                    "id": "verbatim-slack",
+                    "name": "Verbatim Slack",
+                    "deliver": "origin",
+                    "origin": {"platform": "slack", "chat_id": "C123"},
+                },
+                content,
+            )
+
+        assert result is None
+        assert send_mock.await_args.args[3] == content
+        assert send_mock.await_args.kwargs["slack_blocks"] is None
+        assert send_mock.await_args.kwargs["slack_attachments"] is None
+
+    def test_live_slack_delivery_preserves_structured_metadata(self):
+        from concurrent.futures import Future
+        from gateway.config import Platform
+
+        adapter = AsyncMock()
+        adapter.send.return_value = MagicMock(success=True)
+        pconfig = MagicMock(enabled=True)
+        mock_cfg = MagicMock()
+        mock_cfg.platforms = {Platform.SLACK: pconfig}
+        loop = MagicMock()
+        loop.is_running.return_value = True
+        blocks = [{"type": "section", "text": {"type": "mrkdwn", "text": "*Rows*"}}]
+
+        def run_coro(coro, _loop):
+            import asyncio as _asyncio
+
+            future = Future()
+            future.set_result(_asyncio.run(coro))
+            return future
+
+        with (
+            patch("gateway.config.load_gateway_config", return_value=mock_cfg),
+            patch("cron.scheduler.load_config", return_value={"cron": {"wrap_response": False}}),
+            patch("asyncio.run_coroutine_threadsafe", side_effect=run_coro),
+        ):
+            result = _deliver_result(
+                {
+                    "id": "structured-slack-live",
+                    "name": "Structured Slack",
+                    "deliver": "origin",
+                    "origin": {"platform": "slack", "chat_id": "C123"},
+                },
+                json.dumps({"text": "fallback", "slack_blocks": blocks}),
+                adapters={Platform.SLACK: adapter},
+                loop=loop,
+            )
+
+        assert result is None
+        assert adapter.send.await_args.args[:2] == ("C123", "fallback")
+        metadata = adapter.send.await_args.kwargs["metadata"]
+        assert metadata["slack_blocks"] == blocks
+
 
     def test_relay_fronted_home_uses_relay_config_and_live_adapter(self, monkeypatch, tmp_path):
         """Persisted Slack home survives restart without native Slack config."""
@@ -1974,5 +2097,3 @@ class TestSetCronSessionTitle:
         out = _set_cron_session_title(db, "sess-1", "Nightly Synthesis")
         assert out == "Nightly Synthesis #2"
         db.get_next_title_in_lineage.assert_called_once_with("Nightly Synthesis")
-
-

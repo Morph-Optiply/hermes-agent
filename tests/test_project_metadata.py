@@ -153,6 +153,46 @@ def test_pyproject_pins_match_lazy_deps_pins():
     )
 
 
+def test_discord_voice_install_paths_do_not_reintroduce_stale_pynacl_cap():
+    """Discord voice stays enabled without its extra downgrading PyNaCl."""
+    from packaging.version import Version
+    from tools.lazy_deps import LAZY_DEPS
+
+    dependency_sets = {
+        "pyproject messaging extra": _load_optional_dependencies()["messaging"],
+        "lazy Discord installer": LAZY_DEPS["platform.discord"],
+    }
+    for source, specs in dependency_sets.items():
+        normalized = [spec.lower().replace("_", "-") for spec in specs]
+        assert not any(spec.startswith("discord.py[voice]") for spec in normalized), source
+        pins = _exact_pins(specs)
+        assert {"discord.py", "pynacl", "davey"} <= pins.keys(), source
+        assert Version(pins["pynacl"]) >= Version("1.6.2"), source
+
+
+def test_security_dependencies_are_pinned_across_lazy_and_extra_paths():
+    from tools.lazy_deps import LAZY_DEPS
+
+    extras = _load_optional_dependencies()
+    dependency_sets = {
+        "lazy Telegram installer": (LAZY_DEPS["platform.telegram"], "tornado", "6.5.7"),
+        "messaging extra": (extras["messaging"], "tornado", "6.5.7"),
+        "Termux extra": (extras["termux"], "tornado", "6.5.7"),
+        "lazy computer-use installer": (
+            LAZY_DEPS["tool.computer_use"],
+            "pydantic-settings",
+            "2.14.2",
+        ),
+        "computer-use extra": (
+            extras["computer-use"],
+            "pydantic-settings",
+            "2.14.2",
+        ),
+    }
+    for source, (specs, package, expected) in dependency_sets.items():
+        assert _exact_pins(specs).get(package) == expected, source
+
+
 
 
 

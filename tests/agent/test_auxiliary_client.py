@@ -1612,6 +1612,51 @@ class TestCallLlmPaymentFallback:
         # Labelled as an auth error, not mis-tagged as a connection error.
         assert mock_fb.call_args.kwargs.get("reason") == "auth error"
 
+    def test_auto_route_fallback_skips_concrete_failed_provider(self, monkeypatch):
+        """An auto route must not retry the concrete backend that just failed."""
+        monkeypatch.setenv("OPENROUTER_API_KEY", "or-key")
+        primary_client = MagicMock()
+        primary_client.base_url = "https://openrouter.ai/api/v1"
+        primary_client.chat.completions.create.side_effect = _AuxAuth401("expired key")
+        fallback_client = MagicMock()
+        fallback_client.chat.completions.create.return_value = _DummyResponse("fallback")
+
+        with (
+            patch(
+                "agent.auxiliary_client._get_cached_client",
+                return_value=(primary_client, "primary-model"),
+            ),
+            patch(
+                "agent.auxiliary_client._resolve_task_provider_model",
+                return_value=("auto", "primary-model", None, None, None),
+            ),
+            patch(
+                "agent.auxiliary_client._refresh_provider_credentials",
+                return_value=False,
+            ),
+            patch(
+                "agent.auxiliary_client._try_configured_fallback_chain",
+                return_value=(None, None, ""),
+            ) as configured,
+            patch(
+                "agent.auxiliary_client._try_main_fallback_chain",
+                return_value=(None, None, ""),
+            ) as main_chain,
+            patch(
+                "agent.auxiliary_client._try_payment_fallback",
+                return_value=(fallback_client, "fallback-model", "nous"),
+            ) as discovery,
+        ):
+            result = call_llm(
+                task="compression",
+                messages=[{"role": "user", "content": "hello"}],
+            )
+
+        assert result.choices[0].message.content == "fallback"
+        assert configured.call_args.args[1] == "openrouter"
+        assert main_chain.call_args.args[1] == "openrouter"
+        assert discovery.call_args.args[0] == "openrouter"
+
 
 
 class TestStaleFallbackCandidateSkip:
@@ -1712,10 +1757,84 @@ class TestStaleFallbackCandidateSkip:
 
         assert result.choices[0].message.content == "openrouter-serves"
         assert mock_fb.call_count == 2
+        assert [call.args[0] for call in mock_fb.call_args_list] == [
+            "openai-codex",
+            "openai-codex",
+        ]
         assert mock_fb.call_args_list[1].kwargs.get("reason") == "stale fallback credential"
         mock_mark.assert_called_once_with("anthropic")
         assert stale_fb.chat.completions.create.call_count == 1
         assert healthy_fb.chat.completions.create.call_count == 1
+
+    @pytest.mark.asyncio
+    async def test_async_unrefreshable_stale_candidate_rescan_skips_primary(self):
+        """Async initial discovery and stale rescan exclude the concrete route."""
+        primary_client = MagicMock()
+        primary_client.base_url = "https://chatgpt.com/backend-api/codex"
+        primary_client.chat.completions.create = AsyncMock(
+            side_effect=self._timeout_err()
+        )
+
+        stale_fb = MagicMock()
+        stale_fb.base_url = "https://api.anthropic.com"
+        stale_fb.chat.completions.create = AsyncMock(
+            side_effect=_AuxAuth401("Invalid bearer token")
+        )
+
+        healthy_fb = MagicMock()
+        healthy_fb.base_url = "https://openrouter.ai/api/v1"
+        healthy_fb.chat.completions.create = AsyncMock(
+            return_value=_DummyResponse("openrouter-serves")
+        )
+
+        fb_walks = [
+            (stale_fb, "claude-haiku-4-5-20251001", "anthropic"),
+            (healthy_fb, "fallback-model", "openrouter"),
+        ]
+
+        with (
+            patch(
+                "agent.auxiliary_client._resolve_task_provider_model",
+                return_value=("auto", None, None, None, None),
+            ),
+            patch(
+                "agent.auxiliary_client._get_cached_client",
+                return_value=(primary_client, "gpt-5.5"),
+            ),
+            patch(
+                "agent.auxiliary_client._try_configured_fallback_chain",
+                return_value=(None, None, ""),
+            ),
+            patch(
+                "agent.auxiliary_client._try_main_fallback_chain",
+                return_value=(None, None, ""),
+            ),
+            patch(
+                "agent.auxiliary_client._try_payment_fallback",
+                side_effect=fb_walks,
+            ) as mock_fb,
+            patch(
+                "agent.auxiliary_client._to_async_client",
+                side_effect=lambda client, model, **_kwargs: (client, model),
+            ),
+            patch(
+                "agent.auxiliary_client._refresh_provider_credentials",
+                return_value=False,
+            ),
+            patch("agent.auxiliary_client._mark_provider_unhealthy") as mock_mark,
+        ):
+            result = await async_call_llm(
+                task="compression",
+                messages=[{"role": "user", "content": "summarize"}],
+            )
+
+        assert result.choices[0].message.content == "openrouter-serves"
+        assert [call.args[0] for call in mock_fb.call_args_list] == [
+            "openai-codex",
+            "openai-codex",
+        ]
+        assert mock_fb.call_args_list[1].kwargs.get("reason") == "stale fallback credential"
+        mock_mark.assert_called_once_with("anthropic")
 
     def test_non_auth_fallback_error_still_raises(self, monkeypatch):
         """A non-auth error from the fallback candidate propagates unchanged."""

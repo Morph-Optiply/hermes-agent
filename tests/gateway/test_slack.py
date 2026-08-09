@@ -11,6 +11,7 @@ We mock the slack modules at import time to avoid collection errors.
 import asyncio
 import contextlib
 import importlib
+import json
 from importlib.machinery import PathFinder
 import os
 import socket
@@ -32,6 +33,145 @@ from gateway.platforms.base import (
     SendResult,
     is_host_excluded_by_no_proxy,
 )
+
+
+class TestStructuredSlackSend:
+    @pytest.mark.asyncio
+    async def test_send_passes_explicit_blocks_and_attachments(self, adapter):
+        adapter._app.client.chat_postMessage = AsyncMock(return_value={"ts": "999.1"})
+        blocks = [{"type": "section", "text": {"type": "mrkdwn", "text": "*Report*"}}]
+        attachments = [{"text": "details"}]
+
+        result = await adapter.send(
+            "C123",
+            "fallback **report**",
+            metadata={
+                "thread_id": "111.2",
+                "slack_blocks": blocks,
+                "slack_attachments": attachments,
+            },
+        )
+
+        assert result.success is True
+        kwargs = adapter._app.client.chat_postMessage.await_args.kwargs
+        assert kwargs == {
+            "channel": "C123",
+            "text": "fallback *report*",
+            "mrkdwn": True,
+            "blocks": blocks,
+            "attachments": attachments,
+            "thread_ts": "111.2",
+        }
+
+    @pytest.mark.asyncio
+    async def test_send_extracts_blocks_from_json_payload(self, adapter):
+        adapter._app.client.chat_postMessage = AsyncMock(return_value={"ts": "999.2"})
+        blocks = [{"type": "section", "text": {"type": "mrkdwn", "text": "*Rows*"}}]
+        payload = json.dumps({"text": "Usage summary", "slack_blocks": blocks})
+
+        result = await adapter.send("C123", payload)
+
+        assert result.success is True
+        kwargs = adapter._app.client.chat_postMessage.await_args.kwargs
+        assert kwargs["text"] == "Usage summary"
+        assert kwargs["blocks"] == blocks
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "payload",
+        [
+            json.dumps(
+                {
+                    "text": "ordinary payload",
+                    "blocks": [{"type": "section"}],
+                    "attachments": [{"text": "details"}],
+                }
+            ),
+            json.dumps(
+                {
+                    "text": "",
+                    "fallback_text": "",
+                    "slack_blocks": [{"type": "section"}],
+                }
+            ),
+        ],
+    )
+    async def test_send_keeps_non_opt_in_json_verbatim(self, adapter, payload):
+        adapter._app.client.chat_postMessage = AsyncMock(return_value={"ts": "999.3"})
+
+        result = await adapter.send("C123", payload)
+
+        assert result.success is True
+        kwargs = adapter._app.client.chat_postMessage.await_args.kwargs
+        assert kwargs["text"] == payload
+        assert "blocks" not in kwargs
+        assert "attachments" not in kwargs
+
+
+def test_rich_text_table_is_extracted_as_tab_separated_rows():
+    blocks = [
+        {
+            "type": "rich_text",
+            "elements": [
+                {
+                    "type": "rich_text_table",
+                    "elements": [
+                        {
+                            "type": "rich_text_table_row",
+                            "elements": [
+                                {
+                                    "type": "rich_text_table_cell",
+                                    "elements": [
+                                        {
+                                            "type": "rich_text_section",
+                                            "elements": [{"type": "text", "text": "SKU"}],
+                                        }
+                                    ],
+                                },
+                                {
+                                    "type": "rich_text_table_cell",
+                                    "elements": [
+                                        {
+                                            "type": "rich_text_section",
+                                            "elements": [{"type": "text", "text": "Stock"}],
+                                        }
+                                    ],
+                                },
+                            ],
+                        },
+                        {
+                            "type": "rich_text_table_row",
+                            "elements": [
+                                {
+                                    "type": "rich_text_table_cell",
+                                    "elements": [
+                                        {
+                                            "type": "rich_text_section",
+                                            "elements": [{"type": "text", "text": "ABC-1"}],
+                                        }
+                                    ],
+                                },
+                                {
+                                    "type": "rich_text_table_cell",
+                                    "elements": [
+                                        {
+                                            "type": "rich_text_section",
+                                            "elements": [{"type": "text", "text": "12"}],
+                                        }
+                                    ],
+                                },
+                            ],
+                        },
+                    ],
+                }
+            ],
+        }
+    ]
+
+    text = _slack_mod._extract_text_from_slack_blocks(blocks)
+
+    assert text == "SKU\tStock\nABC-1\t12"
+
 
 
 # ---------------------------------------------------------------------------
@@ -1092,6 +1232,65 @@ class TestStandaloneSendUserDmResolution:
         assert session.post.call_count == 1
         assert "chat.postMessage" in session.post.call_args.args[0]
 
+    @pytest.mark.asyncio
+    async def test_structured_payload_reaches_standalone_chat_post_message(self):
+        post_resp = self._mock_resp({"ok": True, "ts": "123.457"})
+        session = self._mock_session(post_resp)
+        config = PlatformConfig(enabled=True, token="xoxb-fake-token")
+        blocks = [{"type": "section", "text": {"type": "mrkdwn", "text": "*Rows*"}}]
+        attachments = [{"text": "details"}]
+        message = json.dumps(
+            {
+                "text": "fallback **report**",
+                "slack_blocks": blocks,
+                "slack_attachments": attachments,
+            }
+        )
+
+        with patch.object(_slack_mod.aiohttp, "ClientSession", return_value=session):
+            result = await _slack_mod._standalone_send(config, "C123", message)
+
+        assert result["success"] is True
+        payload = session.post.call_args.kwargs["json"]
+        assert payload["text"] == "fallback *report*"
+        assert payload["blocks"] == blocks
+        assert payload["attachments"] == attachments
+        assert session.post.call_count == 1
+        assert "chat.postMessage" in session.post.call_args.args[0]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "message",
+        [
+            json.dumps(
+                {
+                    "text": "ordinary payload",
+                    "blocks": [{"type": "section"}],
+                    "attachments": [{"text": "details"}],
+                }
+            ),
+            json.dumps(
+                {
+                    "fallback_text": "",
+                    "slack_attachments": [{"text": "details"}],
+                }
+            ),
+        ],
+    )
+    async def test_non_opt_in_json_reaches_standalone_verbatim(self, message):
+        post_resp = self._mock_resp({"ok": True, "ts": "123.458"})
+        session = self._mock_session(post_resp)
+        config = PlatformConfig(enabled=True, token="xoxb-fake-token")
+
+        with patch.object(_slack_mod.aiohttp, "ClientSession", return_value=session):
+            result = await _slack_mod._standalone_send(config, "C123", message)
+
+        assert result["success"] is True
+        payload = session.post.call_args.kwargs["json"]
+        assert payload["text"] == message
+        assert "blocks" not in payload
+        assert "attachments" not in payload
+
 
     @pytest.mark.asyncio
     async def test_user_id_media_delivery_resolves_dm_before_upload(self, tmp_path):
@@ -1930,7 +2129,6 @@ class TestMessageRouting:
         await adapter._handle_slack_message(event)
 
         adapter.handle_message.assert_not_called()
-
 
     @pytest.mark.asyncio
     async def test_message_edit_with_new_mention_processed(self, adapter):
@@ -4558,4 +4756,3 @@ class TestSlackUserAgent:
         """Module constant matches the HermesAgent/<version> convention used
         elsewhere in the codebase for platform-partner attribution."""
         assert _slack_mod._HERMES_SLACK_USER_AGENT_PREFIX.startswith("HermesAgent/")
-
