@@ -1222,6 +1222,9 @@ def discord_skill_commands_by_category(
 _SLACK_MAX_SLASH_COMMANDS = 50
 _SLACK_NAME_LIMIT = 32
 _SLACK_INVALID_CHARS = re.compile(r"[^a-z0-9_\-]")
+_SLACK_VALID_NAME = re.compile(r"^[a-z0-9][a-z0-9_\-]{0,31}$")
+_SLACK_QUICK_COMMAND_DESCRIPTION = "Configured quick command."
+_SLACK_QUICK_COMMAND_ARGS_HINT = "[args]"
 _SLACK_RESERVED_COMMANDS = frozenset({
     # Built-in Slack slash commands that cannot be registered by apps.
     # https://slack.com/help/articles/201259356-Use-built-in-slash-commands
@@ -1292,6 +1295,69 @@ def _sanitize_slack_name(raw: str) -> str:
     return name[:_SLACK_NAME_LIMIT]
 
 
+def _is_valid_slack_quick_command_name(raw: Any) -> bool:
+    """Return True when *raw* is already a Slack-safe slash name."""
+    return isinstance(raw, str) and bool(_SLACK_VALID_NAME.fullmatch(raw))
+
+
+def _configured_quick_commands() -> Mapping[str, Any]:
+    """Return quick commands from the active profile config.
+
+    The gateway accepts ``quick_commands`` at the config root and, for older
+    gateway-shaped config snippets, under ``gateway.quick_commands``. Mirror
+    that read-only lookup here without merging defaults or exposing command
+    bodies in the generated Slack manifest.
+    """
+    try:
+        from hermes_cli.config import read_raw_config_readonly
+        cfg = read_raw_config_readonly()
+    except Exception:
+        return {}
+
+    quick_commands = cfg.get("quick_commands") if isinstance(cfg, dict) else None
+    if quick_commands is None and isinstance(cfg, dict):
+        gateway_cfg = cfg.get("gateway")
+        if isinstance(gateway_cfg, dict):
+            quick_commands = gateway_cfg.get("quick_commands")
+    return quick_commands if isinstance(quick_commands, dict) else {}
+
+
+def _iter_quick_command_entries(
+    reserved_names: set[str] | frozenset[str],
+) -> list[tuple[str, str, str]]:
+    """Return Slack-native entries for valid configured quick commands.
+
+    Quick commands are user/profile-defined gateway slash commands. Surface
+    only entries the gateway can execute (``type: alias`` with a target, or
+    ``type: exec`` with a command), require the configured key to already be a
+    Slack-safe name, and skip names that collide with built-ins or plugin
+    commands so user config cannot shadow packaged command surfaces.
+    """
+    entries: list[tuple[str, str, str]] = []
+    quick_commands = _configured_quick_commands()
+    for name in sorted(quick_commands):
+        if not _is_valid_slack_quick_command_name(name):
+            continue
+        if name in reserved_names or name in _SLACK_RESERVED_COMMANDS:
+            continue
+        qcmd = quick_commands.get(name)
+        if not isinstance(qcmd, Mapping):
+            continue
+        qtype = str(qcmd.get("type") or "").strip().lower()
+        if qtype == "alias":
+            if not str(qcmd.get("target") or "").strip():
+                continue
+        elif qtype == "exec":
+            if not str(qcmd.get("command") or "").strip():
+                continue
+        else:
+            continue
+        entries.append(
+            (name, _SLACK_QUICK_COMMAND_DESCRIPTION, _SLACK_QUICK_COMMAND_ARGS_HINT)
+        )
+    return entries
+
+
 def slack_native_slashes() -> list[tuple[str, str, str]]:
     """Return (slash_name, description, usage_hint) triples for Slack.
 
@@ -1302,7 +1368,9 @@ def slack_native_slashes() -> list[tuple[str, str, str]]:
 
     Both canonical names and aliases are included so users can type any
     documented form (e.g. ``/background``, ``/bg``, and ``/btw`` all work).
-    Plugin-registered slash commands are included too.
+    Plugin-registered slash commands are included too. Valid quick commands
+    from the active profile config are included before the registry pass so
+    user-defined slashes are not truncated behind built-ins at Slack's cap.
 
     Commands whose sanitized name collides with a Slack built-in
     (e.g. ``/status``, ``/me``, ``/join``) are silently skipped.  Users
@@ -1314,6 +1382,18 @@ def slack_native_slashes() -> list[tuple[str, str, str]]:
     gets dropped by the clamp or for free-form questions.
     """
     overrides = _resolve_config_gates()
+    plugin_entries = list(_iter_plugin_command_entries())
+    reserved_dynamic_names = {
+        _sanitize_slack_name(name)
+        for cmd in COMMAND_REGISTRY
+        if _is_gateway_available(cmd, overrides)
+        for name in (cmd.name, *cmd.aliases)
+    }
+    reserved_dynamic_names.update(
+        _sanitize_slack_name(name) for name, _description, _args_hint in plugin_entries
+    )
+    reserved_dynamic_names.discard("")
+
     entries: list[tuple[str, str, str]] = []
     seen: set[str] = set()
 
@@ -1351,6 +1431,12 @@ def slack_native_slashes() -> list[tuple[str, str, str]]:
         if cmd is not None:
             _add(alias, f"Alias for /{cmd.name} — {cmd.description}", cmd.args_hint or "")
 
+    # User/profile quick commands are real gateway slash commands too. Add
+    # them before the registry pass so they do not sit behind the 50-command
+    # cap, but only after excluding collisions with built-ins/plugins above.
+    for name, description, args_hint in _iter_quick_command_entries(reserved_dynamic_names):
+        _add(name, description, args_hint)
+
     # First pass: canonical names (so they win slots if we hit the cap).
     for cmd in COMMAND_REGISTRY:
         if not _is_gateway_available(cmd, overrides):
@@ -1367,7 +1453,7 @@ def slack_native_slashes() -> list[tuple[str, str, str]]:
             _add(alias, f"Alias for /{cmd.name} — {cmd.description}", cmd.args_hint or "")
 
     # Third pass: plugin commands.
-    for name, description, args_hint in _iter_plugin_command_entries():
+    for name, description, args_hint in plugin_entries:
         _add(name, description, args_hint or "")
 
     return entries

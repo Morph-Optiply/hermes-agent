@@ -198,7 +198,82 @@ class TestSlackNativeSlashes:
     COMMAND_REGISTRY entry as a first-class Slack slash, matching Discord
     and Telegram."""
 
+    def _with_quick_commands(self, monkeypatch, quick_commands):
+        monkeypatch.setattr(
+            "hermes_cli.config.read_raw_config_readonly",
+            lambda: {"quick_commands": quick_commands},
+        )
 
+    def test_quick_alias_is_native_slash_before_registry_cap(self, monkeypatch):
+        self._with_quick_commands(
+            monkeypatch,
+            {"adhd": {"type": "alias", "target": "/i-have-adhd"}},
+        )
+
+        slashes = slack_native_slashes()
+        matches = [entry for entry in slashes if entry[0] == "adhd"]
+
+        assert matches == [("adhd", "Configured quick command.", "[args]")]
+        assert len(slashes) <= 50
+        assert [name for name, _desc, _hint in slashes].index("adhd") < [
+            name for name, _desc, _hint in slashes
+        ].index("help")
+
+    def test_quick_exec_is_native_slash_without_command_body(self, monkeypatch):
+        self._with_quick_commands(
+            monkeypatch,
+            {"ops_check": {"type": "exec", "command": "echo secret-value"}},
+        )
+
+        matches = [entry for entry in slack_native_slashes() if entry[0] == "ops_check"]
+
+        assert matches == [("ops_check", "Configured quick command.", "[args]")]
+
+    def test_quick_builtin_collision_keeps_builtin(self, monkeypatch):
+        self._with_quick_commands(
+            monkeypatch,
+            {"help": {"type": "alias", "target": "/status"}},
+        )
+
+        matches = [entry for entry in slack_native_slashes() if entry[0] == "help"]
+
+        assert len(matches) == 1
+        assert matches[0][1] != "Configured quick command."
+
+    def test_invalid_quick_slack_names_are_skipped(self, monkeypatch):
+        self._with_quick_commands(
+            monkeypatch,
+            {
+                "Bad": {"type": "alias", "target": "/help"},
+                "bad space": {"type": "exec", "command": "echo ok"},
+                "bad/slash": {"type": "alias", "target": "/help"},
+                "good-name": {"type": "alias", "target": "/help"},
+            },
+        )
+
+        names = {name for name, _desc, _hint in slack_native_slashes()}
+
+        assert "good-name" in names
+        assert "Bad" not in names
+        assert "bad" not in names
+        assert "badspace" not in names
+        assert "badslash" not in names
+
+    def test_malformed_quick_commands_are_skipped(self, monkeypatch):
+        self._with_quick_commands(
+            monkeypatch,
+            {
+                "missing_target": {"type": "alias"},
+                "missing_command": {"type": "exec"},
+                "unsupported": {"type": "prompt", "target": "/help"},
+            },
+        )
+
+        names = {name for name, _desc, _hint in slack_native_slashes()}
+
+        assert "missing_target" not in names
+        assert "missing_command" not in names
+        assert "unsupported" not in names
 
     def test_names_respect_slack_limits(self):
         for name, _desc, _hint in slack_native_slashes():
